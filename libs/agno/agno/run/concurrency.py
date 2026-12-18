@@ -110,32 +110,38 @@ async def background_run_slot(
     if await ais_cancelled(run_id):
         raise RunCancelledException(run_id)
 
-    # Race the semaphore acquire against cancellation. asyncio.wait with a
-    # timeout does not cancel the acquire task, so the semaphore's waiter queue
-    # is only ever cancelled once, at the final decision point.
-    acquire_task = asyncio.ensure_future(semaphore.acquire())
-    try:
-        while True:
-            done, _ = await asyncio.wait({acquire_task}, timeout=cancellation_poll_interval)
-            if acquire_task in done:
-                acquire_task.result()
-                break
-            if await ais_cancelled(run_id):
-                raise RunCancelledException(run_id)
-    except BaseException:
-        if acquire_task.done() and not acquire_task.cancelled() and acquire_task.exception() is None:
-            # The acquire won the race against the exception: give the slot back
-            semaphore.release()
-        else:
-            acquire_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await acquire_task
-            # cancel() can land after the acquire already succeeded
-            if not acquire_task.cancelled() and acquire_task.exception() is None:
+    waited = semaphore.locked()
+    if not waited:
+        await semaphore.acquire()
+    else:
+        # Race the semaphore acquire against cancellation. asyncio.wait with a
+        # timeout does not cancel the acquire task, so the semaphore's waiter queue
+        # is only ever cancelled once, at the final decision point.
+        acquire_task = asyncio.ensure_future(semaphore.acquire())
+        try:
+            while True:
+                done, _ = await asyncio.wait({acquire_task}, timeout=cancellation_poll_interval)
+                if acquire_task in done:
+                    acquire_task.result()
+                    break
+                if await ais_cancelled(run_id):
+                    raise RunCancelledException(run_id)
+        except BaseException:
+            if acquire_task.done() and not acquire_task.cancelled() and acquire_task.exception() is None:
+                # The acquire won the race against the exception: give the slot back
                 semaphore.release()
-        raise
+            else:
+                acquire_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await acquire_task
+                # cancel() can land after the acquire already succeeded
+                if not acquire_task.cancelled() and acquire_task.exception() is None:
+                    semaphore.release()
+            raise
 
     try:
+        if waited and await ais_cancelled(run_id):
+            raise RunCancelledException(run_id)
         yield
     finally:
         semaphore.release()

@@ -238,6 +238,77 @@ class TestCancellationWhileWaiting:
         assert executed.is_set()
         await asyncio.wait_for(holder_task, timeout=2)
 
+    @pytest.mark.asyncio
+    async def test_cancel_before_slot_release_does_not_yield_and_frees_slot(self):
+        """A queued run cancelled right before the slot opens must still raise
+        RunCancelledException and release the slot to the next waiter."""
+        from agno.exceptions import RunCancelledException
+        from agno.run.cancel import acancel_run, aregister_run
+
+        set_background_max_concurrency(1)
+        await aregister_run("cancelled-waiter")
+        await aregister_run("next-waiter")
+
+        next_ran = asyncio.Event()
+
+        async def cancelled_waiter():
+            async with background_run_slot(run_id="cancelled-waiter", cancellation_poll_interval=5.0):
+                pytest.fail("cancelled waiter must not enter slot after release")
+
+        async def next_waiter():
+            async with background_run_slot(run_id="next-waiter", cancellation_poll_interval=5.0):
+                next_ran.set()
+
+        async with background_run_slot():
+            cancelled_task = asyncio.create_task(cancelled_waiter())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            next_task = asyncio.create_task(next_waiter())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert await acancel_run("cancelled-waiter")
+
+        with pytest.raises(RunCancelledException):
+            await asyncio.wait_for(cancelled_task, timeout=2)
+
+        await asyncio.wait_for(next_task, timeout=2)
+        assert next_ran.is_set()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_queued_background_run_does_not_enter_running_on_slot_release(self):
+        """End-to-end _execute_background regression for #12489: a queued run
+        cancelled before the slot opens transitions directly to CANCELLED at
+        the PENDING stage and never enters execute()."""
+        from agno.run.agent import RunOutput
+        from agno.run.background import _execute_background
+        from agno.run.base import CancellationStage, RunStatus
+        from agno.run.cancel import acancel_run, aregister_run
+
+        set_background_max_concurrency(1)
+        run = RunOutput(run_id="queued-run", status=RunStatus.pending)
+        await aregister_run(run.run_id)
+        events: list[str] = []
+
+        async def transition(_full_run: bool) -> None:
+            events.append(run.status.value)
+
+        async def execute() -> None:
+            events.append("execute called")
+
+        async with background_run_slot():
+            task = asyncio.create_task(_execute_background(run, execute, transition))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert await acancel_run(run.run_id)
+
+        await asyncio.wait_for(task, timeout=2)
+        assert events == [RunStatus.cancelled.value]
+        assert run.cancellation_stage == CancellationStage.pending
+
+        # Slot must remain usable by the next run
+        async with background_run_slot(run_id="after-cancelled"):
+            pass
+
 
 class TestQueueConfig:
     def test_default_is_none_not_a_number(self):
