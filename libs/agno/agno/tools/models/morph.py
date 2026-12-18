@@ -1,10 +1,30 @@
 import os
+import tempfile
+from contextlib import suppress
 from os import getenv
 from textwrap import dedent
 from typing import Optional
 
 from agno.tools import Toolkit
 from agno.utils.log import log_debug, log_error
+
+
+def _atomic_write_text(file_path: str, content: str) -> None:
+    """Write content to a same-directory temp file and atomically replace file_path."""
+    parent_dir = os.path.dirname(os.path.abspath(file_path))
+    fd, tmp_path = tempfile.mkstemp(prefix=".morph_", dir=parent_dir)
+    os.close(fd)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, file_path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
 
 try:
     from openai import OpenAI
@@ -127,16 +147,15 @@ class MorphTools(Toolkit):
             if response.choices and response.choices[0].message.content:
                 final_code = response.choices[0].message.content
 
+                backup_file = f"{target_file}.backup"
                 try:
-                    backup_file = f"{target_file}.backup"
-                    with open(backup_file, "w", encoding="utf-8") as f:
-                        f.write(actual_file_content)
+                    _atomic_write_text(backup_file, actual_file_content)
+                except Exception as e:
+                    return f"Failed to write backup for {target_file}: {e}"
 
-                    # Write the new code
-                    with open(target_file, "w", encoding="utf-8") as f:
-                        f.write(final_code)
+                try:
+                    _atomic_write_text(target_file, final_code)
                     return f"Successfully applied edit to {target_file} using Morph Fast Apply! Original content backed up as {backup_file}"
-
                 except Exception as e:
                     return f"Successfully applied edit but failed to write back to {target_file}: {e}"
 

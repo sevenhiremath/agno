@@ -95,12 +95,15 @@ def test_edit_file_success_with_file_reading(mock_morph_tools, mock_successful_r
 
     with patch("os.path.exists", return_value=True):
         with patch("builtins.open", mock_open(read_data=original_content)) as mock_file:
-            result = mock_morph_tools.edit_file(target_file=target_file, instructions=instructions, code_edit=code_edit)
+            with patch("agno.tools.models.morph._atomic_write_text") as mock_atomic_write:
+                result = mock_morph_tools.edit_file(
+                    target_file=target_file, instructions=instructions, code_edit=code_edit
+                )
 
     # Verify file operations
     mock_file.assert_any_call(target_file, "r", encoding="utf-8")
-    mock_file.assert_any_call(f"{target_file}.backup", "w", encoding="utf-8")
-    mock_file.assert_any_call(target_file, "w", encoding="utf-8")
+    mock_atomic_write.assert_any_call(f"{target_file}.backup", original_content)
+    mock_atomic_write.assert_any_call(target_file, mock_successful_response.choices[0].message.content)
 
     # Verify API call
     expected_content = (
@@ -125,10 +128,14 @@ def test_edit_file_success_with_provided_original_code(mock_morph_tools, mock_su
     mock_morph_tools._morph_client.chat.completions.create.return_value = mock_successful_response
 
     with patch("os.path.exists", return_value=True):
-        with patch("builtins.open", mock_open(read_data=file_content)) as mock_file:
-            result = mock_morph_tools.edit_file(
-                target_file=target_file, instructions=instructions, code_edit=code_edit, original_code=provided_original
-            )
+        with patch("builtins.open", mock_open(read_data=file_content)):
+            with patch("agno.tools.models.morph._atomic_write_text") as mock_atomic_write:
+                result = mock_morph_tools.edit_file(
+                    target_file=target_file,
+                    instructions=instructions,
+                    code_edit=code_edit,
+                    original_code=provided_original,
+                )
 
     # Verify API call uses provided original code
     expected_content = (
@@ -139,9 +146,7 @@ def test_edit_file_success_with_provided_original_code(mock_morph_tools, mock_su
     )
 
     # Verify backup uses actual file content, not provided original
-    handle = mock_file()
-    backup_write_calls = [call for call in handle.write.call_args_list if call[0][0] == file_content]
-    assert len(backup_write_calls) == 1
+    mock_atomic_write.assert_any_call(f"{target_file}.backup", file_content)
 
     assert "Successfully applied edit" in result
 
@@ -170,19 +175,16 @@ def test_edit_file_write_error(mock_morph_tools, mock_successful_response):
 
     mock_morph_tools._morph_client.chat.completions.create.return_value = mock_successful_response
 
-    def mock_open_side_effect(file_path, mode, **kwargs):
-        if mode == "r":
-            return mock_open(read_data=original_content)()
-        elif file_path.endswith(".backup"):
-            return mock_open()()
-        else:  # Writing to target file
+    def mock_atomic_write_side_effect(file_path, _content):
+        if not file_path.endswith(".backup"):
             raise Exception(write_error)
 
     with patch("os.path.exists", return_value=True):
-        with patch("builtins.open", side_effect=mock_open_side_effect):
-            result = mock_morph_tools.edit_file(
-                target_file=target_file, instructions="test instruction", code_edit="test edit"
-            )
+        with patch("builtins.open", mock_open(read_data=original_content)):
+            with patch("agno.tools.models.morph._atomic_write_text", side_effect=mock_atomic_write_side_effect):
+                result = mock_morph_tools.edit_file(
+                    target_file=target_file, instructions="test instruction", code_edit="test edit"
+                )
 
     assert f"Successfully applied edit but failed to write back to {target_file}: {write_error}" in result
 
@@ -197,9 +199,12 @@ def test_edit_file_empty_original_code(mock_morph_tools, mock_successful_respons
 
     with patch("os.path.exists", return_value=True):
         with patch("builtins.open", mock_open(read_data=original_content)):
-            result = mock_morph_tools.edit_file(
-                target_file=target_file, instructions="I am adding a new function", code_edit="def new_function(): pass"
-            )
+            with patch("agno.tools.models.morph._atomic_write_text"):
+                result = mock_morph_tools.edit_file(
+                    target_file=target_file,
+                    instructions="I am adding a new function",
+                    code_edit="def new_function(): pass",
+                )
 
     assert "Successfully applied edit" in result
 
@@ -241,15 +246,84 @@ def test_edit_file_always_writes_to_file(mock_morph_tools, mock_successful_respo
     mock_morph_tools._morph_client.chat.completions.create.return_value = mock_successful_response
 
     with patch("os.path.exists", return_value=True):
-        with patch("builtins.open", mock_open(read_data=original_content)) as mock_file:
-            result = mock_morph_tools.edit_file(
-                target_file=target_file, instructions="test instruction", code_edit="test edit"
-            )
+        with patch("builtins.open", mock_open(read_data=original_content)):
+            with patch("agno.tools.models.morph._atomic_write_text") as mock_atomic_write:
+                result = mock_morph_tools.edit_file(
+                    target_file=target_file, instructions="test instruction", code_edit="test edit"
+                )
 
     # Verify that backup file was created (indicates file writing occurred)
-    mock_file.assert_any_call(f"{target_file}.backup", "w", encoding="utf-8")
+    mock_atomic_write.assert_any_call(f"{target_file}.backup", original_content)
     # Verify that original file was written to
-    mock_file.assert_any_call(target_file, "w", encoding="utf-8")
+    mock_atomic_write.assert_any_call(target_file, mock_successful_response.choices[0].message.content)
 
     assert "Successfully applied edit" in result
     assert "backup" in result
+
+
+def test_edit_file_preserves_target_and_backup_on_target_write_failure(
+    tmp_path, monkeypatch, mock_morph_tools, mock_successful_response
+):
+    """If writing the edited content fails (even after partial write), target and backup stay intact."""
+    target = tmp_path / "demo.py"
+    backup = tmp_path / "demo.py.backup"
+    target.write_text("original content", encoding="utf-8")
+    backup.write_text("previous backup", encoding="utf-8")
+
+    mock_morph_tools._morph_client.chat.completions.create.return_value = mock_successful_response
+
+    real_open = open
+    write_count = 0
+
+    def failing_target_open(file, mode="r", *args, **kwargs):
+        nonlocal write_count
+        f = real_open(file, mode, *args, **kwargs)
+        if "w" in mode:
+            write_count += 1
+            if write_count == 2:
+                orig_write = f.write
+
+                def partial_then_fail(data):
+                    orig_write(data[:4])
+                    raise OSError("Disk full during target write")
+
+                f.write = partial_then_fail
+        return f
+
+    monkeypatch.setattr("builtins.open", failing_target_open)
+    result = mock_morph_tools.edit_file(str(target), "replace", "edit")
+
+    assert "failed to write" in result.lower()
+    assert target.read_text(encoding="utf-8") == "original content"
+    assert backup.read_text(encoding="utf-8") == "original content"
+
+
+def test_edit_file_preserves_existing_backup_on_backup_write_failure(
+    tmp_path, monkeypatch, mock_morph_tools, mock_successful_response
+):
+    """If writing the backup fails, both existing backup and target stay intact and message does not claim success."""
+    target = tmp_path / "demo.py"
+    backup = tmp_path / "demo.py.backup"
+    target.write_text("original content", encoding="utf-8")
+    backup.write_text("previous backup", encoding="utf-8")
+
+    mock_morph_tools._morph_client.chat.completions.create.return_value = mock_successful_response
+
+    real_open = open
+
+    def failing_backup_open(file, mode="r", *args, **kwargs):
+        f = real_open(file, mode, *args, **kwargs)
+        if "w" in mode:
+
+            def fail_write(_data):
+                raise OSError("Disk full during backup write")
+
+            f.write = fail_write
+        return f
+
+    monkeypatch.setattr("builtins.open", failing_backup_open)
+    result = mock_morph_tools.edit_file(str(target), "replace", "edit")
+
+    assert not result.startswith("Successfully applied edit")
+    assert target.read_text(encoding="utf-8") == "original content"
+    assert backup.read_text(encoding="utf-8") == "previous backup"
